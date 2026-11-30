@@ -56374,5 +56374,97 @@ ReactDOM.createRoot(document.getElementById('root')).render(/*#__PURE__*/React.c
   else boot();
 })();
 </script>
+<style>
+/* ── PC表示（幅1024px以上）専用のレイアウト改善 ─────────────────────
+   スマホ幅（1023px以下）には一切影響しない。アプリのロジックには触れず、
+   既存クラスへのスタイル上書きのみで構成する。 */
+@media (min-width: 1024px) {
+
+  /* 全体コンテナ：スマホ幅430pxの上限を外し、左サイドバー分を空けて最大1240pxまで広げる */
+  #root {
+    max-width: 1240px;
+    margin-left: 208px;
+    margin-right: auto;
+  }
+
+  /* 下部ナビ → 左サイドバー化（画面幅いっぱいに間延びさせない） */
+  .bottom-nav {
+    width: 208px;
+    height: 100vh;
+    flex-direction: column;
+    justify-content: flex-start;
+    align-items: stretch;
+    gap: 4px;
+    padding: 18px 10px;
+    padding-bottom: calc(18px + var(--safe-b));
+    border-top: none;
+    border-right: 1px solid rgba(0,0,0,0.08);
+    overflow-y: auto;
+  }
+  .nav-item {
+    flex: none;
+    flex-direction: row;
+    justify-content: flex-start;
+    gap: 10px;
+    width: 100%;
+    padding: 10px 12px;
+    border-radius: 12px;
+    min-height: 48px;
+  }
+  .nav-item.active { background: var(--accent-light); }
+  .nav-label { font-size: 13px; }
+
+  /* 下部ナビが無くなる分、コンテンツ下部の余白を詰め、左右に少し余裕を持たせる */
+  .content { padding: 20px 22px 64px; }
+
+  /* KPIタイル：画面幅に応じて列を増やす（従来は2列固定） */
+  .stat-grid { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+
+  /* 顧客カード内の情報行：項目が多い場合は横に展開する */
+  .customer-info-row { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
+
+  /* ダッシュボード（直下にstat-gridを持つ画面）：カード類を2列グリッドに並べる。
+     stat-gridと先頭カード（ミッションバナー）は全幅のままにする */
+  .content > div:has(> .stat-grid) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    align-items: start;
+  }
+  .content > div:has(> .stat-grid) > * { min-width: 0; margin-bottom: 0; }
+  .content > div:has(> .stat-grid) > .stat-grid { grid-column: 1 / -1; }
+  .content > div:has(> .stat-grid) > .card:first-child { grid-column: 1 / -1; }
+
+  /* 顧客一覧（直下にcustomer-cardを持つ画面）：顧客カードを2列に並べ、
+     検索・絞り込み等のカード以外は全幅のままにする */
+  .content > div:has(> .customer-card) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    align-items: start;
+  }
+  .content > div:has(> .customer-card) > * { min-width: 0; }
+  .content > div:has(> .customer-card) > .customer-card { margin-bottom: 0; }
+  .content > div:has(> .customer-card) > :not(.customer-card) { grid-column: 1 / -1; }
+
+  /* 全画面オーバーレイ（顧客詳細など）：サイドバーを避け、本文は最大1240pxで中央寄せ */
+  .full-screen { left: 208px; width: auto; right: 0; }
+  .full-content { max-width: 1240px; margin: 0 auto; padding: 20px 22px 56px; }
+
+  /* ボトムシート（ドロワー）：PCでは少し広げ、コンテンツ領域の中央に寄せる */
+  .overlay { padding-left: 208px; }
+  .drawer { max-width: 640px; }
+
+  /* FAB：コンテンツの右端に合わせる（サイドバー208px＋最大幅1240pxを超えた分を加味） */
+  .fab { right: max(16px, calc(100vw - 1432px)); }
+
+  /* 同期ピル（Step 2の同期コードが body 直下に生成するボタン）：
+     下部ナビ前提の bottom:76px を、サイドバー配置に合わせて詰める */
+  body > button:has(> #nexus-sync-text) {
+    bottom: 20px !important;
+    right: max(12px, calc(100vw - 1436px)) !important;
+  }
+}
+</style>
 </body>
 </html>
