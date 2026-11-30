@@ -55776,5 +55776,603 @@ function App() {
   }));
 }
 ReactDOM.createRoot(document.getElementById('root')).render(/*#__PURE__*/React.createElement(App, null));</script>
+<script>
+/* =====================================================================
+ * MEDILIFE NEXUS Step 2：Google Drive 自動同期（SyncService）
+ * ---------------------------------------------------------------------
+ * 方針（NEXUS改造プラン.md §4）：
+ * - 既存の保存層（useLS）には一切触らない。localStorage は端末キャッシュ
+ *   として残し、同期はこの外付けレイヤーだけで行う。
+ * - 同期ペイロードは現行の全データバックアップJSONそのもの。
+ *   スナップショット生成は既存の nexusReadBackupSnapshotFromStorage()、
+ *   受信データの検証は nexusValidateFullBackupStructure() を再利用する。
+ * - 認証は Google Identity Services（GIS）＋ Drive API、スコープは
+ *   drive.file のみ。appDataFolder は使わない（Muse のコネクタからも
+ *   同じファイルが見える状態を維持するため）。
+ * - Drive 側の改訂が想定と違う場合は自動上書きせず、利用者が選ぶ
+ *   ダイアログを出す（自動マージはしない。既存の復元フローと同じ思想）。
+ * - 同期ジョブは Web Locks でリーダータブのみが実行する。
+ * - NEXUS_GOOGLE_CLIENT_ID が未設定（空文字）の場合、このブロックは
+ *   UIも通信も一切出さず、従来動作のままになる。
+ * ===================================================================== */
+(function () {
+  'use strict';
+
+  /* ★ 本人が一度だけ設定する値：Google Cloud で作成した OAuth
+   * クライアントID（手順は Step2_本人の設定手順.md）。
+   * クライアントIDは公開HTMLに埋め込んで問題ない（シークレットは使わない）。 */
+  var NEXUS_GOOGLE_CLIENT_ID = '1085111663935-e9rl9747phslcanb0c66ogdk8mggk29f.apps.googleusercontent.com';
+
+  var NEXUS_SYNC_FOLDER_NAME = 'MEDILIFE NEXUS';
+  var NEXUS_SYNC_FILE_NAME = 'nexus-backup.json';
+  var NEXUS_SYNC_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+  var NEXUS_SYNC_STATE_KEY = 'nexus_drive_sync_state_v1'; // 端末ローカルの同期台帳（バックアップ対象外）
+  var NEXUS_SYNC_LOCK_NAME = 'nexus_drive_sync_leader';
+  var NEXUS_SYNC_DEBOUNCE_MS = 4000;   // 変更が静まってから送信するまでの待ち時間
+  var NEXUS_SYNC_POLL_MS = 20000;      // ローカル変更の監視間隔
+  var NEXUS_SYNC_REMOTE_CHECK_EVERY = 9; // ポーリング何回に1回、Drive側の新着も確認するか
+
+  // クライアントID未設定なら完全に従来動作（静かに無効）。
+  if (!NEXUS_GOOGLE_CLIENT_ID) return;
+
+  var DRIVE_API = 'https://www.googleapis.com/drive/v3/files';
+  var DRIVE_UPLOAD = 'https://www.googleapis.com/upload/drive/v3/files';
+
+  var sync = {
+    token: null,          // アクセストークン（メモリ内のみ保持。localStorageには保存しない）
+    tokenExpiry: 0,
+    tokenClient: null,
+    signedIn: false,
+    isLeader: false,
+    started: false,
+    fileId: null,
+    folderId: null,
+    lastVersion: null,    // 最後に確認した Drive 側の版（version）
+    lastSyncedHash: null, // 最後に Drive と一致していた内容ハッシュ
+    lastSyncedAt: null,
+    dirty: false,
+    uploading: false,
+    conflict: null,       // { driveData, driveMeta } 競合ダイアログ表示中
+    remoteAvailable: false,
+    pollCount: 0,
+    status: '初期化中',
+    statusKind: 'idle'    // idle | ok | busy | warn | error | off
+  };
+
+  /* ---------- 小物ユーティリティ ---------- */
+
+  // キー順に依存しない安定した文字列化（ハッシュ比較用）
+  function stableStringify(v) {
+    if (v === null || typeof v !== 'object') return JSON.stringify(v);
+    if (Array.isArray(v)) return '[' + v.map(stableStringify).join(',') + ']';
+    var keys = Object.keys(v).sort();
+    return '{' + keys.map(function (k) { return JSON.stringify(k) + ':' + stableStringify(v[k]); }).join(',') + '}';
+  }
+  // cyrb53 ハッシュ（変更検知用。暗号用途ではない）
+  function hashString(str) {
+    var h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+    for (var i = 0, ch; i < str.length; i++) {
+      ch = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 2654435761);
+      h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return (h2 >>> 0).toString(16) + (h1 >>> 0).toString(16);
+  }
+  // スナップショットの内容ハッシュ（exportedAt は生成のたびに変わるため除外）
+  function snapshotHash(snapshot) {
+    if (!snapshot) return null;
+    var copy = {};
+    Object.keys(snapshot).forEach(function (k) { if (k !== 'exportedAt') copy[k] = snapshot[k]; });
+    return hashString(stableStringify(copy));
+  }
+  function localSnapshot() {
+    try { return nexusReadBackupSnapshotFromStorage(); } catch (e) { return null; }
+  }
+  function localHash() { return snapshotHash(localSnapshot()); }
+  function customerCount(data) {
+    return data && Array.isArray(data.customers) ? data.customers.length : 0;
+  }
+  function loadSyncState() {
+    try {
+      var raw = localStorage.getItem(NEXUS_SYNC_STATE_KEY);
+      if (!raw) return;
+      var s = JSON.parse(raw);
+      sync.fileId = s.fileId || null;
+      sync.folderId = s.folderId || null;
+      sync.lastVersion = s.version || null;
+      sync.lastSyncedHash = s.syncedHash || null;
+      sync.lastSyncedAt = s.syncedAt || null;
+    } catch (e) {}
+  }
+  function saveSyncState() {
+    try {
+      localStorage.setItem(NEXUS_SYNC_STATE_KEY, JSON.stringify({
+        fileId: sync.fileId, folderId: sync.folderId, version: sync.lastVersion,
+        syncedHash: sync.lastSyncedHash, syncedAt: sync.lastSyncedAt
+      }));
+    } catch (e) {}
+  }
+  function fmtTime(iso) {
+    if (!iso) return '';
+    try { return new Date(iso).toLocaleString('ja-JP'); } catch (e) { return iso; }
+  }
+
+  /* ---------- 状態表示（小さなピル＋競合ダイアログ） ---------- */
+
+  var pillEl = null, pillTextEl = null;
+  function ensurePill() {
+    if (pillEl) return pillEl;
+    pillEl = document.createElement('button');
+    pillEl.type = 'button';
+    pillEl.style.cssText = 'position:fixed;right:12px;bottom:calc(76px + env(safe-area-inset-bottom, 0px));z-index:9998;' +
+      'display:flex;align-items:center;gap:6px;padding:7px 12px;border-radius:999px;border:1px solid #E4E4E8;' +
+      'background:rgba(255,255,255,0.95);box-shadow:0 2px 10px rgba(0,0,0,0.12);font-size:12px;color:#18181B;cursor:pointer;';
+    var dot = document.createElement('span');
+    dot.id = 'nexus-sync-dot';
+    dot.style.cssText = 'width:8px;height:8px;border-radius:50%;background:#9CA3AF;flex:none;';
+    pillTextEl = document.createElement('span');
+    pillTextEl.id = 'nexus-sync-text';
+    pillEl.appendChild(dot);
+    pillEl.appendChild(pillTextEl);
+    pillEl.addEventListener('click', onPillClick);
+    document.body.appendChild(pillEl);
+    return pillEl;
+  }
+  function setStatus(text, kind) {
+    sync.status = text; sync.statusKind = kind || 'idle';
+    ensurePill();
+    var colors = { idle: '#9CA3AF', ok: '#22C55E', busy: '#5B5BD6', warn: '#F59E0B', error: '#EF4444', off: '#9CA3AF' };
+    var dot = document.getElementById('nexus-sync-dot');
+    if (dot) dot.style.background = colors[sync.statusKind] || colors.idle;
+    if (pillTextEl) pillTextEl.textContent = '☁ ' + text;
+    pillEl.title = 'MEDILIFE NEXUS の Google Drive 同期状態。クリックで操作します。';
+  }
+  function onPillClick() {
+    if (sync.conflict) { showConflictDialog(); return; }
+    if (sync.remoteAvailable) {
+      if (confirm('Google Drive 側に、この端末より新しいデータがあります。\nDrive の内容でこの端末を置き換えますか？（置き換え前に現在の内容は自動退避されます）')) {
+        fetchAndApplyRemote('manual');
+      }
+      return;
+    }
+    if (!sync.signedIn) { requestToken(false); return; }
+    // 接続済みなら即時同期を試みる
+    checkAndSync(true);
+  }
+
+  var conflictOverlayEl = null;
+  function showConflictDialog() {
+    if (!sync.conflict) return;
+    hideConflictDialog();
+    var driveData = sync.conflict.driveData;
+    var driveMeta = sync.conflict.driveMeta || {};
+    var local = localSnapshot();
+    conflictOverlayEl = document.createElement('div');
+    conflictOverlayEl.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.45);display:flex;align-items:center;justify-content:center;padding:16px;';
+    var box = document.createElement('div');
+    box.style.cssText = 'background:#fff;border-radius:16px;max-width:420px;width:100%;padding:20px;font-size:14px;color:#18181B;line-height:1.6;';
+    box.innerHTML = '<div style="font-weight:700;font-size:16px;margin-bottom:8px;">⚠️ 同期データの競合</div>' +
+      '<div>Google Drive 側のデータが、想定と違う内容に更新されています。自動では上書きしません。どちらを正にするか選んでください。</div>' +
+      '<div style="margin:12px 0;padding:10px;background:#F6F6F8;border-radius:10px;">' +
+      'Drive側：顧客 ' + customerCount(driveData) + ' 件／書出 ' + fmtTime(driveData && driveData.exportedAt) + '<br>' +
+      'この端末：顧客 ' + customerCount(local) + ' 件／最終同期 ' + (sync.lastSyncedAt ? fmtTime(sync.lastSyncedAt) : 'なし') +
+      '</div>';
+    var btnDrive = document.createElement('button');
+    btnDrive.type = 'button';
+    btnDrive.textContent = 'Drive側を採用（この端末を置き換え）';
+    btnDrive.style.cssText = 'display:block;width:100%;padding:12px;margin:8px 0;border:none;border-radius:10px;background:#5B5BD6;color:#fff;font-size:14px;cursor:pointer;';
+    btnDrive.addEventListener('click', function () {
+      var data = sync.conflict.driveData;
+      var meta = sync.conflict.driveMeta;
+      sync.conflict = null; hideConflictDialog();
+      applyDriveData(data, meta);
+    });
+    var btnLocal = document.createElement('button');
+    btnLocal.type = 'button';
+    btnLocal.textContent = 'この端末を採用（Driveを上書き）';
+    btnLocal.style.cssText = 'display:block;width:100%;padding:12px;margin:8px 0;border:1px solid #E4E4E8;border-radius:10px;background:#fff;font-size:14px;cursor:pointer;';
+    btnLocal.addEventListener('click', function () {
+      sync.conflict = null; hideConflictDialog();
+      uploadLocal(true);
+    });
+    var btnLater = document.createElement('button');
+    btnLater.type = 'button';
+    btnLater.textContent = '後で決める';
+    btnLater.style.cssText = 'display:block;width:100%;padding:12px;margin:8px 0;border:none;border-radius:10px;background:transparent;color:#6B6B80;font-size:14px;cursor:pointer;';
+    btnLater.addEventListener('click', function () { hideConflictDialog(); setStatus('同期：競合の判断待ち', 'warn'); });
+    box.appendChild(btnDrive); box.appendChild(btnLocal); box.appendChild(btnLater);
+    conflictOverlayEl.appendChild(box);
+    document.body.appendChild(conflictOverlayEl);
+  }
+  function hideConflictDialog() {
+    if (conflictOverlayEl && conflictOverlayEl.parentNode) conflictOverlayEl.parentNode.removeChild(conflictOverlayEl);
+    conflictOverlayEl = null;
+  }
+
+  /* ---------- GIS（Google Identity Services）認証 ---------- */
+
+  function loadGisScript() {
+    return new Promise(function (resolve, reject) {
+      if (window.google && google.accounts && google.accounts.oauth2) { resolve(); return; }
+      var s = document.createElement('script');
+      s.src = 'https://accounts.google.com/gsi/client';
+      s.async = true; s.defer = true;
+      s.onload = function () { resolve(); };
+      s.onerror = function () { reject(new Error('gis_load_failed')); };
+      document.head.appendChild(s);
+    });
+  }
+  function initTokenClient() {
+    sync.tokenClient = google.accounts.oauth2.initTokenClient({
+      client_id: NEXUS_GOOGLE_CLIENT_ID,
+      scope: NEXUS_SYNC_SCOPE,
+      callback: function (resp) {
+        if (resp && resp.access_token) {
+          sync.token = resp.access_token;
+          sync.tokenExpiry = Date.now() + ((resp.expires_in || 3600) - 60) * 1000;
+          sync.signedIn = true;
+          onSignedIn();
+        } else {
+          sync.signedIn = false;
+          setStatus('同期：未接続（タップで接続）', 'off');
+        }
+      },
+      error_callback: function () {
+        // サイレント取得の失敗（未同意・セッション切れ等）はここに来る。
+        // 従来動作は妨げず、同期だけ無効のままにする。
+        sync.signedIn = false;
+        setStatus('同期：未接続（タップで接続）', 'off');
+      }
+    });
+  }
+  function requestToken(silent) {
+    if (!sync.tokenClient) return;
+    try {
+      sync.tokenClient.requestAccessToken({ prompt: silent ? '' : 'consent' });
+    } catch (e) {
+      sync.signedIn = false;
+      setStatus('同期：未接続（タップで接続）', 'off');
+    }
+  }
+  function ensureToken() {
+    if (sync.token && Date.now() < sync.tokenExpiry) return Promise.resolve(sync.token);
+    return new Promise(function (resolve, reject) {
+      var prevCallback = sync.tokenClient.callback;
+      sync.tokenClient.callback = function (resp) {
+        sync.tokenClient.callback = prevCallback;
+        if (resp && resp.access_token) {
+          sync.token = resp.access_token;
+          sync.tokenExpiry = Date.now() + ((resp.expires_in || 3600) - 60) * 1000;
+          sync.signedIn = true;
+          if (typeof prevCallback === 'function') prevCallback(resp);
+          resolve(sync.token);
+        } else {
+          reject(new Error('token_unavailable'));
+        }
+      };
+      requestToken(true);
+      setTimeout(function () { if (!sync.token || Date.now() >= sync.tokenExpiry) reject(new Error('token_timeout')); }, 15000);
+    });
+  }
+
+  /* ---------- Drive API ---------- */
+
+  function driveFetch(url, options, retry) {
+    return ensureToken().then(function (token) {
+      var opts = options || {};
+      opts.headers = Object.assign({}, opts.headers || {}, { 'Authorization': 'Bearer ' + token });
+      return fetch(url, opts).then(function (res) {
+        if (res.status === 401 && !retry) {
+          sync.token = null; sync.tokenExpiry = 0;
+          return driveFetch(url, options, true);
+        }
+        if (!res.ok) throw new Error('drive_http_' + res.status);
+        return res;
+      });
+    });
+  }
+  function driveJson(url, options) {
+    return driveFetch(url, options).then(function (res) { return res.json(); });
+  }
+  function findFolder() {
+    var q = "name='" + NEXUS_SYNC_FOLDER_NAME + "' and mimeType='application/vnd.google-apps.folder' and trashed=false";
+    return driveJson(DRIVE_API + '?q=' + encodeURIComponent(q) + '&fields=' + encodeURIComponent('files(id,name,modifiedTime)') + '&orderBy=modifiedTime desc').then(function (r) {
+      var files = (r && r.files) || [];
+      if (files.length > 0) { sync.folderId = files[0].id; return sync.folderId; }
+      return driveJson(DRIVE_API, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: NEXUS_SYNC_FOLDER_NAME, mimeType: 'application/vnd.google-apps.folder' })
+      }).then(function (created) { sync.folderId = created.id; return sync.folderId; });
+    });
+  }
+  function findFile() {
+    var q = "name='" + NEXUS_SYNC_FILE_NAME + "' and '" + sync.folderId + "' in parents and trashed=false";
+    return driveJson(DRIVE_API + '?q=' + encodeURIComponent(q) + '&fields=' + encodeURIComponent('files(id,name,version,modifiedTime)') + '&orderBy=modifiedTime desc').then(function (r) {
+      var files = (r && r.files) || [];
+      if (files.length > 0) { sync.fileId = files[0].id; return files[0]; }
+      return null;
+    });
+  }
+  function getFileMeta() {
+    if (!sync.fileId) return Promise.resolve(null);
+    return driveJson(DRIVE_API + '/' + sync.fileId + '?fields=' + encodeURIComponent('id,version,modifiedTime,md5Checksum,size'));
+  }
+  function downloadFile() {
+    return driveFetch(DRIVE_API + '/' + sync.fileId + '?alt=media').then(function (res) { return res.text(); }).then(function (text) {
+      var data = JSON.parse(text);
+      if (!data || data.__medilifeBackup !== true) throw new Error('drive_data_not_backup');
+      var check = nexusValidateFullBackupStructure(data);
+      if (!check.ok) throw new Error('drive_data_invalid_' + check.reason);
+      return data;
+    });
+  }
+  function createFileWithContent(text) {
+    return driveJson(DRIVE_API, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: NEXUS_SYNC_FILE_NAME, parents: [sync.folderId], mimeType: 'application/json' })
+    }).then(function (created) {
+      sync.fileId = created.id;
+      return uploadContent(text);
+    });
+  }
+  function uploadContent(text) {
+    return driveFetch(DRIVE_UPLOAD + '/' + sync.fileId + '?uploadType=media&fields=' + encodeURIComponent('id,version,modifiedTime'), {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: text
+    }).then(function (res) { return res.json(); });
+  }
+
+  /* ---------- Drive データの適用（復元と同じ安全順序） ---------- */
+
+  // 既存の復元フローと同じく「検証→退避→適用→読み直し」を踏む。
+  // 適用は localStorage への直接書き込み＋再読み込みで行う（useLS の
+  // setX が最終的に行うのも同じ localStorage 書き込みであり、再読み込みで
+  // App が新しい内容から起動する）。Dot リクエストの restoredInvalid 付与は
+  // nexusApplyFullBackupData の変換と同一にする。
+  function applyDriveData(data, meta) {
+    var retreat;
+    try {
+      retreat = nexusRetreatBeforeRestoreWithSelection();
+    } catch (e) {
+      alert('復元前の退避で問題が発生したため、Drive データの適用を中止しました。既存データは変更されていません。');
+      return false;
+    }
+    if (!retreat || !retreat.ok) {
+      alert('復元前の退避に失敗したため、Drive データの適用を中止しました。既存データは変更されていません。');
+      return false;
+    }
+    try {
+      var prepared = data;
+      if (Array.isArray(data.nexusDotRequests)) {
+        prepared = Object.assign({}, data, {
+          nexusDotRequests: data.nexusDotRequests.map(function (r) {
+            return r.status === 'applied' ? r : Object.assign({}, r, { restoredInvalid: true });
+          })
+        });
+      }
+      Object.keys(NEXUS_FULL_BACKUP_LS_KEY_MAP).forEach(function (field) {
+        if (prepared[field] === undefined) return;
+        var lsKey = NEXUS_FULL_BACKUP_LS_KEY_MAP[field];
+        if (prepared[field] === null) localStorage.removeItem(lsKey);
+        else localStorage.setItem(lsKey, JSON.stringify(prepared[field]));
+      });
+      // 読み直し検証（最低限、顧客が配列として読めること）
+      var verify = JSON.parse(localStorage.getItem('customers_v1') || 'null');
+      if (!Array.isArray(verify)) throw new Error('verify_failed');
+    } catch (e) {
+      alert('Drive データの適用に失敗しました。画面を再読み込みすると、退避データからの復旧案内が出る場合があります。');
+      return false;
+    }
+    sync.lastSyncedHash = snapshotHash(data);
+    sync.lastSyncedAt = new Date().toISOString();
+    if (meta) sync.lastVersion = meta.version || sync.lastVersion;
+    saveSyncState();
+    location.reload();
+    return true;
+  }
+
+  /* ---------- 同期本体 ---------- */
+
+  function markSynced(hash, version) {
+    sync.lastSyncedHash = hash;
+    if (version !== undefined && version !== null) sync.lastVersion = version;
+    sync.lastSyncedAt = new Date().toISOString();
+    sync.dirty = false;
+    sync.remoteAvailable = false;
+    saveSyncState();
+    setStatus('同期済み ' + new Date(sync.lastSyncedAt).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' }), 'ok');
+  }
+
+  function uploadLocal(force) {
+    if (sync.uploading) return Promise.resolve(false);
+    var snapshot = localSnapshot();
+    if (!snapshot) return Promise.resolve(false);
+    var hash = snapshotHash(snapshot);
+    if (!force && hash === sync.lastSyncedHash) { sync.dirty = false; return Promise.resolve(true); }
+    sync.uploading = true;
+    setStatus('同期中…', 'busy');
+    var proceed = force ? Promise.resolve(null) : getFileMeta();
+    return proceed.then(function (meta) {
+      // 送信直前に Drive 側の版を再確認し、想定外の更新があれば止める
+      if (!force && meta && sync.lastVersion !== null && String(meta.version) !== String(sync.lastVersion)) {
+        return downloadFile().then(function (driveData) {
+          sync.uploading = false;
+          sync.conflict = { driveData: driveData, driveMeta: meta };
+          setStatus('同期：競合が発生', 'warn');
+          showConflictDialog();
+          return false;
+        });
+      }
+      var text = JSON.stringify(snapshot);
+      var op = sync.fileId ? uploadContent(text) : createFileWithContent(text);
+      return op.then(function (result) {
+        sync.uploading = false;
+        markSynced(hash, result && result.version);
+        return true;
+      });
+    }).catch(function (e) {
+      sync.uploading = false;
+      setStatus('同期：失敗（通信を確認）', 'error');
+      return false;
+    });
+  }
+
+  var debounceTimer = null;
+  function scheduleUpload() {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(function () { debounceTimer = null; uploadLocal(false); }, NEXUS_SYNC_DEBOUNCE_MS);
+  }
+
+  // 起動時：Drive とローカルを突き合わせ、片方だけが進んでいれば自動で揃える。
+  // 両方とも前回同期時点から変わっている場合は競合として利用者に委ねる。
+  function initialReconcile() {
+    return findFolder().then(function () { return findFile(); }).then(function (file) {
+      if (!file) {
+        // Drive 側にまだ無い → 現在のローカルを正として初回アップロード
+        return uploadLocal(true);
+      }
+      sync.fileId = file.id;
+      return getFileMeta().then(function (meta) {
+        return downloadFile().then(function (driveData) {
+          var driveHash = snapshotHash(driveData);
+          var lh = localHash();
+          if (driveHash === lh) { markSynced(driveHash, meta && meta.version); return true; }
+          var localUnchanged = sync.lastSyncedHash !== null && lh === sync.lastSyncedHash;
+          var driveUnchanged = sync.lastSyncedHash !== null && driveHash === sync.lastSyncedHash;
+          if (localUnchanged && !driveUnchanged) {
+            applyDriveData(driveData, meta);
+            return true;
+          }
+          if (driveUnchanged && !localUnchanged) {
+            return uploadLocal(false);
+          }
+          if (sync.lastSyncedHash === null && customerCount(localSnapshot()) === 0) {
+            // 初回接続でローカルが空（新しい端末）→ Drive を正とする
+            applyDriveData(driveData, meta);
+            return true;
+          }
+          // 両方変わっている（または初回で両方にデータがある）→ 競合
+          sync.conflict = { driveData: driveData, driveMeta: meta };
+          setStatus('同期：競合が発生', 'warn');
+          showConflictDialog();
+          return false;
+        });
+      });
+    }).catch(function (e) {
+      // オフライン等：ローカルキャッシュで起動し、未同期であることだけ示す
+      setStatus('同期：オフライン（未同期）', 'warn');
+      return false;
+    });
+  }
+
+  function fetchAndApplyRemote() {
+    if (!sync.fileId) return;
+    getFileMeta().then(function (meta) {
+      return downloadFile().then(function (driveData) {
+        sync.remoteAvailable = false;
+        applyDriveData(driveData, meta);
+      });
+    }).catch(function () { setStatus('同期：取得に失敗', 'error'); });
+  }
+
+  function checkRemoteNewer() {
+    if (!sync.fileId || sync.uploading || sync.conflict) return;
+    getFileMeta().then(function (meta) {
+      if (!meta) return;
+      if (sync.lastVersion !== null && String(meta.version) !== String(sync.lastVersion)) {
+        var lh = localHash();
+        if (lh === sync.lastSyncedHash) {
+          sync.remoteAvailable = true;
+          setStatus('Driveに新しいデータ（タップで取得）', 'warn');
+        } else {
+          // ローカルにも未送信の変更がある → 次回送信時に競合として扱う
+          sync.remoteAvailable = false;
+        }
+      }
+    }).catch(function () {});
+  }
+
+  function checkAndSync(manual) {
+    if (!sync.isLeader || !sync.signedIn || sync.uploading || sync.conflict) return;
+    var lh = localHash();
+    if (lh !== null && sync.lastSyncedHash !== null && lh !== sync.lastSyncedHash) {
+      sync.dirty = true;
+      setStatus('同期：未送信の変更あり', 'busy');
+      scheduleUpload();
+    } else if (manual) {
+      setStatus('同期済み ' + (sync.lastSyncedAt ? new Date(sync.lastSyncedAt).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' }) : ''), 'ok');
+    }
+  }
+
+  function startSyncLoop() {
+    if (sync.started) return;
+    sync.started = true;
+    setInterval(function () {
+      if (!sync.signedIn) return;
+      sync.pollCount++;
+      checkAndSync(false);
+      if (sync.pollCount % NEXUS_SYNC_REMOTE_CHECK_EVERY === 0) checkRemoteNewer();
+    }, NEXUS_SYNC_POLL_MS);
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'hidden' && sync.dirty && !sync.uploading) uploadLocal(false);
+    });
+    window.addEventListener('pagehide', function () {
+      if (sync.dirty && !sync.uploading) uploadLocal(false);
+    });
+  }
+
+  function onSignedIn() {
+    setStatus('同期：接続しました', 'busy');
+    if (!sync.isLeader) { setStatus('同期：別タブで同期中', 'idle'); return; }
+    startSyncLoop();
+    initialReconcile();
+  }
+
+  /* ---------- リーダータブ選出（Web Locks） ---------- */
+
+  function tryAcquireLeader() {
+    if (sync.isLeader) return;
+    if (navigator.locks && navigator.locks.request) {
+      navigator.locks.request(NEXUS_SYNC_LOCK_NAME, { ifAvailable: true }, function (lock) {
+        if (!lock) return null; // 他タブがリーダー
+        sync.isLeader = true;
+        if (sync.signedIn) { startSyncLoop(); initialReconcile(); }
+        return new Promise(function () {}); // ロックを保持し続ける
+      }).catch(function () {});
+    } else {
+      // Web Locks 非対応環境では単独タブ前提で同期する
+      sync.isLeader = true;
+      if (sync.signedIn) { startSyncLoop(); initialReconcile(); }
+    }
+  }
+
+  /* ---------- 起動 ---------- */
+
+  function boot() {
+    loadSyncState();
+    ensurePill();
+    setStatus('同期：未接続（タップで接続）', 'off');
+    tryAcquireLeader();
+    // リーダーを取れなかったタブも、リーダータブが閉じたら引き継げるよう定期再試行
+    setInterval(tryAcquireLeader, 60000);
+    loadGisScript().then(function () {
+      initTokenClient();
+      // 以前に同意済みならサイレントにトークンを取得して自動接続する。
+      // 失敗しても従来動作（ローカル利用）は妨げない。
+      requestToken(true);
+    }).catch(function () {
+      setStatus('同期：読み込み失敗（オフライン？）', 'warn');
+    });
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+  else boot();
+})();
+</script>
 </body>
 </html>

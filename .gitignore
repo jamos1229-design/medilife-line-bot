@@ -1,3 +1,8 @@
 node_modules/
 .env
 *.env
+
+# NEXUS の実データ（氏名・住所・契約内容を含むため、絶対にコミットしない）
+medilife_nexus_*.json
+nexus-backup.json
+*.nexusmemory
