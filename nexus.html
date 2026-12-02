@@ -55786,6 +55786,13 @@ ReactDOM.createRoot(document.getElementById('root')).render(/*#__PURE__*/React.c
  * - 同期ペイロードは現行の全データバックアップJSONそのもの。
  *   スナップショット生成は既存の nexusReadBackupSnapshotFromStorage()、
  *   受信データの検証は nexusValidateFullBackupStructure() を再利用する。
+ * - 2026-12-03 追加：「記憶」（IndexedDB）も同じファイルに含める。
+ *   ペイロードへ nexusMemory フィールド（memories／pseudonymMap／
+ *   attachments（画像は Base64））を付加し、適用時に IndexedDB へ
+ *   復元する。フィールドが無い旧バックアップは従来どおり読み込める
+ *   （その場合、記憶は変更しない）。同期ハッシュは従来どおり
+ *   localStorage 分のみで計算し、記憶の変更検知はフィンガープリント
+ *   （lastSyncedMemoryHash）で別に行う。
  * - 認証は Google Identity Services（GIS）＋ Drive API、スコープは
  *   drive.file のみ。appDataFolder は使わない（Muse のコネクタからも
  *   同じファイルが見える状態を維持するため）。
@@ -55829,6 +55836,7 @@ ReactDOM.createRoot(document.getElementById('root')).render(/*#__PURE__*/React.c
     folderId: null,
     lastVersion: null,    // 最後に確認した Drive 側の版（version）
     lastSyncedHash: null, // 最後に Drive と一致していた内容ハッシュ
+    lastSyncedMemoryHash: null, // 最後に Drive と一致していた「記憶」のフィンガープリント
     lastSyncedAt: null,
     dirty: false,
     uploading: false,
@@ -55874,6 +55882,122 @@ ReactDOM.createRoot(document.getElementById('root')).render(/*#__PURE__*/React.c
   function customerCount(data) {
     return data && Array.isArray(data.customers) ? data.customers.length : 0;
   }
+
+  /* ---------- 「記憶」（IndexedDB）の同期ペイロード ---------- */
+
+  // 同期ハッシュは localStorage 分だけで計算する（従来どおり）。Drive から
+  // 読んだデータに nexusMemory が付いていても、LS 分の比較がぶれないよう
+  // 取り除いてからハッシュ化する。
+  function lsOnlyHash(data) {
+    if (!data || !data.nexusMemory) return snapshotHash(data);
+    var copy = {};
+    Object.keys(data).forEach(function (k) { if (k !== 'nexusMemory') copy[k] = data[k]; });
+    return snapshotHash(copy);
+  }
+  // 記憶データのフィンガープリント（変更検知用）。Memory 本文は実データから
+  // 決まる。添付はバイナリを読まず、メタ情報（id・sha256・サイズ）で代表する。
+  function memorySectionFingerprint(memories, pseudonymMap, attachmentMetas) {
+    var memPart = (memories || []).map(function (m) { return stableStringify(m); }).sort();
+    var attPart = (attachmentMetas || []).map(function (a) {
+      return [a.id || '', a.memoryId || '', a.sha256 || '', a.size || 0, a.mimeType || ''].join('|');
+    }).sort();
+    var pmPart = pseudonymMap ? stableStringify(pseudonymMap) : '';
+    return hashString(memPart.join('\n') + '##' + attPart.join('\n') + '##' + pmPart);
+  }
+  var EMPTY_MEMORY_FINGERPRINT = memorySectionFingerprint([], null, []);
+  function attachmentMetaOf(rec) {
+    return {
+      id: rec.id, memoryId: rec.memoryId,
+      sha256: rec.sha256 || '', size: rec.size != null ? rec.size : (rec.blob ? rec.blob.size : 0),
+      mimeType: rec.mimeType || (rec.blob ? rec.blob.type : '')
+    };
+  }
+  function localMemoryFingerprint() {
+    if (typeof MemoryService === 'undefined') return Promise.resolve(null);
+    return Promise.all([MemoryService.getAll(), MemoryService.getPseudonymMap(), MemoryService.getAllAttachments()]).then(function (r) {
+      return memorySectionFingerprint(r[0], r[1], (r[2] || []).map(attachmentMetaOf));
+    }).catch(function () { return null; });
+  }
+  function sectionFingerprint(section) {
+    if (!section) return null;
+    return memorySectionFingerprint(section.memories || [], section.pseudonymMap || null, (section.attachments || []).map(function (a) {
+      return { id: a.id, memoryId: a.memoryId, sha256: a.sha256 || '', size: a.size || 0, mimeType: a.mimeType || '' };
+    }));
+  }
+  function blobToBase64(blob) {
+    return blob.arrayBuffer().then(function (buf) {
+      var bytes = new Uint8Array(buf);
+      var bin = '';
+      var CHUNK = 0x8000;
+      for (var i = 0; i < bytes.length; i += CHUNK) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+      }
+      return btoa(bin);
+    });
+  }
+  function base64ToBlob(b64, type) {
+    var bin = atob(b64);
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: type || '' });
+  }
+  // Drive 同期用に記憶一式を JSON 化できる形へ（添付・サムネイルは Base64）。
+  // 失敗したら null を返し、呼び出し側が「記憶なしで送らない」判断をする。
+  function buildMemorySection() {
+    if (typeof MemoryService === 'undefined') return Promise.resolve(null);
+    return Promise.all([MemoryService.exportBackup(), MemoryService.getPseudonymMap(), MemoryService.getAllAttachments()]).then(function (r) {
+      var atts = r[2] || [];
+      return Promise.all(atts.map(function (rec) {
+        if (!rec.blob) return null;
+        var meta = {
+          id: rec.id, memoryId: rec.memoryId, mimeType: rec.mimeType || rec.blob.type || '',
+          size: rec.size != null ? rec.size : rec.blob.size, width: rec.width, height: rec.height,
+          createdAt: rec.createdAt, originalFileName: rec.originalFileName, sha256: rec.sha256 || ''
+        };
+        return blobToBase64(rec.blob).then(function (b64) {
+          meta.blobBase64 = b64;
+          if (rec.thumbnailBlob && rec.thumbnailBlob !== rec.blob) {
+            return blobToBase64(rec.thumbnailBlob).then(function (tb64) { meta.thumbnailBase64 = tb64; return meta; });
+          }
+          meta.thumbnailSameAsBlob = true;
+          return meta;
+        });
+      })).then(function (attMetas) {
+        return {
+          version: 1,
+          exportedAt: new Date().toISOString(),
+          memories: (r[0] && r[0].memories) || [],
+          pseudonymMap: r[1] || null,
+          attachments: attMetas.filter(Boolean)
+        };
+      });
+    }).catch(function () { return null; });
+  }
+  // Drive から受け取った記憶一式を IndexedDB へ復元する。順序は画像込み
+  // 完全バックアップの復元（nexusRestoreFullBackup）と同じく「添付を先に
+  // 書いてから Memory 本体（merge＝同一IDは上書き）」。仮名マップは
+  // Drive 側を正として置き換える。
+  function restoreMemorySection(section) {
+    if (!section || typeof MemoryService === 'undefined') return Promise.resolve(false);
+    var records = (section.attachments || []).map(function (a) {
+      if (!a.blobBase64) return null;
+      var blob = base64ToBlob(a.blobBase64, a.mimeType);
+      return {
+        id: a.id, memoryId: a.memoryId, blob: blob,
+        thumbnailBlob: a.thumbnailBase64 ? base64ToBlob(a.thumbnailBase64, a.mimeType) : blob,
+        mimeType: a.mimeType, size: a.size, width: a.width, height: a.height,
+        createdAt: a.createdAt, originalFileName: a.originalFileName, sha256: a.sha256 || ''
+      };
+    }).filter(Boolean);
+    var chain = records.length ? MemoryService.bulkPutAttachments(records) : Promise.resolve();
+    return chain.then(function () {
+      if (section.pseudonymMap) return MemoryService.savePseudonymMap(section.pseudonymMap);
+    }).then(function () {
+      if (Array.isArray(section.memories) && section.memories.length) {
+        return MemoryService.importBackup({ __nexusMemoryBackup: true, version: 1, memories: section.memories }, 'merge');
+      }
+    }).then(function () { return true; });
+  }
   function loadSyncState() {
     try {
       var raw = localStorage.getItem(NEXUS_SYNC_STATE_KEY);
@@ -55883,6 +56007,7 @@ ReactDOM.createRoot(document.getElementById('root')).render(/*#__PURE__*/React.c
       sync.folderId = s.folderId || null;
       sync.lastVersion = s.version || null;
       sync.lastSyncedHash = s.syncedHash || null;
+      sync.lastSyncedMemoryHash = s.syncedMemoryHash || null;
       sync.lastSyncedAt = s.syncedAt || null;
     } catch (e) {}
   }
@@ -55890,7 +56015,7 @@ ReactDOM.createRoot(document.getElementById('root')).render(/*#__PURE__*/React.c
     try {
       localStorage.setItem(NEXUS_SYNC_STATE_KEY, JSON.stringify({
         fileId: sync.fileId, folderId: sync.folderId, version: sync.lastVersion,
-        syncedHash: sync.lastSyncedHash, syncedAt: sync.lastSyncedAt
+        syncedHash: sync.lastSyncedHash, syncedMemoryHash: sync.lastSyncedMemoryHash, syncedAt: sync.lastSyncedAt
       }));
     } catch (e) {}
   }
@@ -56168,12 +56293,27 @@ ReactDOM.createRoot(document.getElementById('root')).render(/*#__PURE__*/React.c
       alert('Drive データの適用に失敗しました。画面を再読み込みすると、退避データからの復旧案内が出る場合があります。');
       return false;
     }
-    sync.lastSyncedHash = snapshotHash(data);
-    sync.lastSyncedAt = new Date().toISOString();
-    if (meta) sync.lastVersion = meta.version || sync.lastVersion;
-    saveSyncState();
-    location.reload();
-    return true;
+    var finishApply = function () {
+      sync.lastSyncedHash = lsOnlyHash(data);
+      sync.lastSyncedAt = new Date().toISOString();
+      if (meta) sync.lastVersion = meta.version || sync.lastVersion;
+      saveSyncState();
+      location.reload();
+      return true;
+    };
+    // 「記憶」が含まれていれば、再読み込みの前に IndexedDB へ復元する
+    // （再読み込みで IndexedDB への書き込みが中断されないようにするため）。
+    if (data.nexusMemory) {
+      sync.lastSyncedMemoryHash = sectionFingerprint(data.nexusMemory);
+      return restoreMemorySection(data.nexusMemory).then(function () { return finishApply(); }, function () {
+        // 復元に失敗した場合は台帳の記憶フィンガープリントを未確立に戻し、
+        // 次回起動時の突き合わせで競合として扱わせる（黙って上書きしない）。
+        sync.lastSyncedMemoryHash = null;
+        alert('記憶データの復元に失敗しました。業務データのみ適用します。記憶は「記憶」画面の画像込み完全バックアップから復元できます。');
+        return finishApply();
+      });
+    }
+    return finishApply();
   }
 
   /* ---------- 同期本体 ---------- */
@@ -56193,32 +56333,46 @@ ReactDOM.createRoot(document.getElementById('root')).render(/*#__PURE__*/React.c
     var snapshot = localSnapshot();
     if (!snapshot) return Promise.resolve(false);
     var hash = snapshotHash(snapshot);
-    if (!force && hash === sync.lastSyncedHash) { sync.dirty = false; return Promise.resolve(true); }
-    sync.uploading = true;
-    setStatus('同期中…', 'busy');
-    var proceed = force ? Promise.resolve(null) : getFileMeta();
-    return proceed.then(function (meta) {
-      // 送信直前に Drive 側の版を再確認し、想定外の更新があれば止める
-      if (!force && meta && sync.lastVersion !== null && String(meta.version) !== String(sync.lastVersion)) {
-        return downloadFile().then(function (driveData) {
-          sync.uploading = false;
-          sync.conflict = { driveData: driveData, driveMeta: meta };
-          setStatus('同期：競合が発生', 'warn');
-          showConflictDialog();
-          return false;
+    return localMemoryFingerprint().then(function (memFp) {
+      if (!force && hash === sync.lastSyncedHash && memFp === sync.lastSyncedMemoryHash) { sync.dirty = false; return true; }
+      sync.uploading = true;
+      setStatus('同期中…', 'busy');
+      var proceed = force ? Promise.resolve(null) : getFileMeta();
+      return proceed.then(function (meta) {
+        // 送信直前に Drive 側の版を再確認し、想定外の更新があれば止める
+        if (!force && meta && sync.lastVersion !== null && String(meta.version) !== String(sync.lastVersion)) {
+          return downloadFile().then(function (driveData) {
+            sync.uploading = false;
+            sync.conflict = { driveData: driveData, driveMeta: meta };
+            setStatus('同期：競合が発生', 'warn');
+            showConflictDialog();
+            return false;
+          });
+        }
+        // 「記憶」（IndexedDB）も同じファイルに含めて送る
+        return buildMemorySection().then(function (section) {
+          if (!section && sync.lastSyncedMemoryHash !== null) {
+            // 記憶の読み取りに失敗した状態で送ると、Drive 側の記憶を
+            // 消してしまうため、この回は送信を中止する（次回ポーリングで再試行）。
+            sync.uploading = false;
+            setStatus('同期：失敗（記憶の読み取り）', 'error');
+            return false;
+          }
+          var payload = section ? Object.assign({}, snapshot, { nexusMemory: section }) : snapshot;
+          var text = JSON.stringify(payload);
+          var op = sync.fileId ? uploadContent(text) : createFileWithContent(text);
+          return op.then(function (result) {
+            sync.uploading = false;
+            if (section) sync.lastSyncedMemoryHash = sectionFingerprint(section);
+            markSynced(hash, result && result.version);
+            return true;
+          });
         });
-      }
-      var text = JSON.stringify(snapshot);
-      var op = sync.fileId ? uploadContent(text) : createFileWithContent(text);
-      return op.then(function (result) {
+      }).catch(function (e) {
         sync.uploading = false;
-        markSynced(hash, result && result.version);
-        return true;
+        setStatus('同期：失敗（通信を確認）', 'error');
+        return false;
       });
-    }).catch(function (e) {
-      sync.uploading = false;
-      setStatus('同期：失敗（通信を確認）', 'error');
-      return false;
     });
   }
 
@@ -56239,28 +56393,59 @@ ReactDOM.createRoot(document.getElementById('root')).render(/*#__PURE__*/React.c
       sync.fileId = file.id;
       return getFileMeta().then(function (meta) {
         return downloadFile().then(function (driveData) {
-          var driveHash = snapshotHash(driveData);
-          var lh = localHash();
-          if (driveHash === lh) { markSynced(driveHash, meta && meta.version); return true; }
-          var localUnchanged = sync.lastSyncedHash !== null && lh === sync.lastSyncedHash;
-          var driveUnchanged = sync.lastSyncedHash !== null && driveHash === sync.lastSyncedHash;
-          if (localUnchanged && !driveUnchanged) {
-            applyDriveData(driveData, meta);
-            return true;
-          }
-          if (driveUnchanged && !localUnchanged) {
-            return uploadLocal(false);
-          }
-          if (sync.lastSyncedHash === null && customerCount(localSnapshot()) === 0) {
-            // 初回接続でローカルが空（新しい端末）→ Drive を正とする
-            applyDriveData(driveData, meta);
-            return true;
-          }
-          // 両方変わっている（または初回で両方にデータがある）→ 競合
-          sync.conflict = { driveData: driveData, driveMeta: meta };
-          setStatus('同期：競合が発生', 'warn');
-          showConflictDialog();
-          return false;
+          return localMemoryFingerprint().then(function (localMemFp) {
+            var driveHash = lsOnlyHash(driveData);
+            var driveMemFp = sectionFingerprint(driveData.nexusMemory);
+            var lh = localHash();
+            if (driveHash === lh && driveMemFp === localMemFp) {
+              sync.lastSyncedMemoryHash = driveMemFp;
+              markSynced(driveHash, meta && meta.version);
+              return true;
+            }
+            var localUnchanged = sync.lastSyncedHash !== null && lh === sync.lastSyncedHash;
+            var driveUnchanged = sync.lastSyncedHash !== null && driveHash === sync.lastSyncedHash;
+            // 「記憶」の変更有無。台帳に記録が無い場合（記憶同期の初回）は、
+            // 両側のフィンガープリントを直接比べて判定する。
+            var localMemChanged, driveMemChanged;
+            if (sync.lastSyncedMemoryHash !== null) {
+              localMemChanged = localMemFp !== sync.lastSyncedMemoryHash;
+              driveMemChanged = driveMemFp !== sync.lastSyncedMemoryHash;
+            } else if (driveMemFp === null || driveMemFp === localMemFp) {
+              localMemChanged = driveMemFp === null && localMemFp !== null && localMemFp !== EMPTY_MEMORY_FINGERPRINT;
+              driveMemChanged = false;
+            } else if (localMemFp === null || localMemFp === EMPTY_MEMORY_FINGERPRINT) {
+              localMemChanged = false;
+              driveMemChanged = true;
+            } else {
+              localMemChanged = true;
+              driveMemChanged = true;
+            }
+            if (localMemChanged) localUnchanged = false;
+            if (driveMemChanged) driveUnchanged = false;
+            if (localUnchanged && !driveUnchanged) {
+              applyDriveData(driveData, meta);
+              return true;
+            }
+            if (driveUnchanged && !localUnchanged) {
+              return uploadLocal(false);
+            }
+            if (localUnchanged && driveUnchanged) {
+              // ハッシュ表現の差だけ → 台帳だけ現在値に合わせる
+              sync.lastSyncedMemoryHash = driveMemFp;
+              markSynced(driveHash, meta && meta.version);
+              return true;
+            }
+            if (sync.lastSyncedHash === null && customerCount(localSnapshot()) === 0) {
+              // 初回接続でローカルが空（新しい端末）→ Drive を正とする
+              applyDriveData(driveData, meta);
+              return true;
+            }
+            // 両方変わっている（または初回で両方にデータがある）→ 競合
+            sync.conflict = { driveData: driveData, driveMeta: meta };
+            setStatus('同期：競合が発生', 'warn');
+            showConflictDialog();
+            return false;
+          });
         });
       });
     }).catch(function (e) {
@@ -56287,8 +56472,15 @@ ReactDOM.createRoot(document.getElementById('root')).render(/*#__PURE__*/React.c
       if (sync.lastVersion !== null && String(meta.version) !== String(sync.lastVersion)) {
         var lh = localHash();
         if (lh === sync.lastSyncedHash) {
-          sync.remoteAvailable = true;
-          setStatus('Driveに新しいデータ（タップで取得）', 'warn');
+          // 業務データだけでなく「記憶」も未送信の変更が無いときだけ取得を促す
+          localMemoryFingerprint().then(function (memFp) {
+            if (memFp === sync.lastSyncedMemoryHash) {
+              sync.remoteAvailable = true;
+              setStatus('Driveに新しいデータ（タップで取得）', 'warn');
+            } else {
+              sync.remoteAvailable = false;
+            }
+          });
         } else {
           // ローカルにも未送信の変更がある → 次回送信時に競合として扱う
           sync.remoteAvailable = false;
@@ -56304,9 +56496,19 @@ ReactDOM.createRoot(document.getElementById('root')).render(/*#__PURE__*/React.c
       sync.dirty = true;
       setStatus('同期：未送信の変更あり', 'busy');
       scheduleUpload();
-    } else if (manual) {
-      setStatus('同期済み ' + (sync.lastSyncedAt ? new Date(sync.lastSyncedAt).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' }) : ''), 'ok');
+      return;
     }
+    // 「記憶」だけが変わっている場合も送信対象にする
+    localMemoryFingerprint().then(function (memFp) {
+      if (sync.uploading || sync.conflict) return;
+      if (memFp !== null && sync.lastSyncedMemoryHash !== null && memFp !== sync.lastSyncedMemoryHash) {
+        sync.dirty = true;
+        setStatus('同期：未送信の変更あり', 'busy');
+        scheduleUpload();
+      } else if (manual) {
+        setStatus('同期済み ' + (sync.lastSyncedAt ? new Date(sync.lastSyncedAt).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' }) : ''), 'ok');
+      }
+    });
   }
 
   function startSyncLoop() {
