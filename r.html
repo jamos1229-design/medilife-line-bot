@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>移動中…</title>
+</head>
+<body>
+<p style="font-family:sans-serif;text-align:center;margin-top:40vh;">移動中です…</p>
+<script>
+// 広告主ごとの飛び先。id を増やすだけで広告主を追加できる。
+var DEST = {
+  "demo": "https://jamos1229-design.github.io/medilife-line-bot/profile.html"
+};
+var FALLBACK = "https://jamos1229-design.github.io/medilife-line-bot/profile.html";
+var id = new URLSearchParams(location.search).get("id") || "demo";
+if (!/^[a-zA-Z0-9_-]+$/.test(id)) id = "demo";
+var dest = DEST[id] || FALLBACK;
+var done = false;
+function go() { if (!done) { done = true; location.replace(dest); } }
+// スキャンを数えてから飛ぶ。応答が遅くても1.2秒で必ず飛ぶ。
+try {
+  fetch("https://abacus.jasoncameron.dev/hit/medilife-qr/" + encodeURIComponent(id), { keepalive: true })
+    .then(function(){ setTimeout(go, 150); })
+    .catch(function(){ go(); });
+} catch (e) { go(); }
+setTimeout(go, 1200);
+</script>
+</body>
+</html>
