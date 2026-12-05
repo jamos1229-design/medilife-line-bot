@@ -47417,6 +47417,10 @@ function NexusTab({
   React.useEffect(() => {
     if (planningTargetId) setSubTab('planning');
   }, [planningTargetId]);
+  // 【不具合修正】サブタブ切替時も、メイン画面（window）のスクロール位置を先頭へ戻す。
+  React.useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [subTab]);
   const [sortMode, setSortMode] = useState('gap');
   const [networkView, setNetworkView] = useState('referral');
   const [query, setQuery] = useState('');
