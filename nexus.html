@@ -4229,7 +4229,7 @@ function ContractBlock({
   })), /*#__PURE__*/React.createElement("div", {
     className: "form-group",
     style: {
-      marginBottom: 0
+      marginBottom: 8
     }
   }, /*#__PURE__*/React.createElement("label", {
     className: "form-label"
@@ -4238,6 +4238,30 @@ function ContractBlock({
     placeholder: "例：山田 花子（続柄：妻）",
     value: contract.policyholderAgent || '',
     onChange: s('policyholderAgent')
+  })), /*#__PURE__*/React.createElement("div", {
+    className: "form-group",
+    style: {
+      marginBottom: 8
+    }
+  }, /*#__PURE__*/React.createElement("label", {
+    className: "form-label"
+  }, "家族登録"), /*#__PURE__*/React.createElement("input", {
+    className: "form-input",
+    placeholder: "例：山田 花子（続柄：妻）",
+    value: contract.familyRegistration || '',
+    onChange: s('familyRegistration')
+  })), /*#__PURE__*/React.createElement("div", {
+    className: "form-group",
+    style: {
+      marginBottom: 0
+    }
+  }, /*#__PURE__*/React.createElement("label", {
+    className: "form-label"
+  }, "連絡先（家族・代理人）"), /*#__PURE__*/React.createElement("input", {
+    className: "form-input",
+    placeholder: "例：090-0000-0000（妻・花子）",
+    value: contract.contactInfo || '',
+    onChange: s('contactInfo')
   }))), cat === '損保' ?
   /*#__PURE__*/
   // ── 損保フィールド ──────────────────────────────
@@ -10154,7 +10178,19 @@ function CustomerDetail({
         className: "info-label"
       }, "契約者代理人"), /*#__PURE__*/React.createElement("div", {
         className: "info-value"
-      }, ct.policyholderAgent)), !isSonpo && (ct.termNote || ct.termEnd) && /*#__PURE__*/React.createElement("div", {
+      }, ct.policyholderAgent)), ct.familyRegistration && /*#__PURE__*/React.createElement("div", {
+        className: "info-item"
+      }, /*#__PURE__*/React.createElement("div", {
+        className: "info-label"
+      }, "家族登録"), /*#__PURE__*/React.createElement("div", {
+        className: "info-value"
+      }, ct.familyRegistration)), ct.contactInfo && /*#__PURE__*/React.createElement("div", {
+        className: "info-item"
+      }, /*#__PURE__*/React.createElement("div", {
+        className: "info-label"
+      }, "連絡先（家族・代理人）"), /*#__PURE__*/React.createElement("div", {
+        className: "info-value"
+      }, ct.contactInfo)), !isSonpo && (ct.termNote || ct.termEnd) && /*#__PURE__*/React.createElement("div", {
         className: "info-item",
         style: {
           gridColumn: '1/-1'
@@ -41617,12 +41653,27 @@ function NexusPlanningSection({
       <td>${escapeHtmlForPrint(nexusContractPremiumText(r))}${r.paymentCycle || ''}</td></tr>`).join('') : '<tr><td colspan="11">登録なし</td></tr>';
     // 契約一覧の表には収まらない「補償内容」「備考」「特約」を、表の下に契約ごとの注記として補足表示する
     const notesHtml = list => {
-      const withNotes = list.filter(r => (r.coverage || '').trim() || (r.memo || '').trim() || (r.insuredName || '').trim() || (r.riders || []).some(rd => (parseFloat(rd.amount) || 0) > 0));
+      const withNotes = list.filter(r => (r.coverage || '').trim() || (r.memo || '').trim() || (r.insuredName || '').trim() || (r.beneficiary || '').trim() || (r.proxyClaimant || '').trim() || (r.policyholderAgent || '').trim() || (r.familyRegistration || '').trim() || (r.contactInfo || '').trim() || (r.riders || []).some(rd => (parseFloat(rd.amount) || 0) > 0));
       if (withNotes.length === 0) return '';
       return `<div style="font-size:11px;color:#444;margin-top:6px;">
         ${withNotes.map(r => `<p style="margin:2px 0;"><b>No.${list.indexOf(r) + 1}　${escapeHtmlForPrint([r.type, r.company].filter(Boolean).join('／') || '契約')}</b>：${escapeHtmlForPrint([(r.insuredName || '').trim() ? `被保険者：${r.insuredName}` : '', r.coverage, r.memo].filter(Boolean).join('／'))}
           ${(r.riders || []).filter(rd => (parseFloat(rd.amount) || 0) > 0).map(rd => `<br>・特約：${escapeHtmlForPrint(rd.name || nexusRiderPurposes(rd).join('・') || '特約')}${nexusRiderPurposes(rd).length ? '（' + escapeHtmlForPrint(nexusRiderPurposes(rd).join('・')) + '）' : ''} ${Number(rd.amount).toLocaleString()}円${rd.amountUnit === '日額' ? '／日' : ''}`).join('')}
+          ${(r.beneficiary || '').trim() ? `<br>・受取人：${escapeHtmlForPrint(r.beneficiary)}` : ''}
+          ${(r.proxyClaimant || '').trim() ? `<br>・指定代理請求人：${escapeHtmlForPrint(r.proxyClaimant)}` : ''}
+          ${(r.policyholderAgent || '').trim() ? `<br>・契約者代理人：${escapeHtmlForPrint(r.policyholderAgent)}` : ''}
+          ${(r.familyRegistration || '').trim() ? `<br>・家族登録：${escapeHtmlForPrint(r.familyRegistration)}` : ''}
+          ${(r.contactInfo || '').trim() ? `<br>・連絡先（家族・代理人）：${escapeHtmlForPrint(r.contactInfo)}` : ''}
         </p>`).join('')}
+      </div>`;
+    };
+    // 受取人・代理人・家族登録・連絡先の一覧表。未設定も「未設定」と明示し、面談時の確認漏れに気づけるようにする
+    const relationsHtml = list => {
+      if (!list.length) return '';
+      const cell = v => (v || '').trim() ? escapeHtmlForPrint(v) : '未設定';
+      const rows = list.map((r, i) => `<tr><td>${i + 1}</td><td>${escapeHtmlForPrint([r.type, r.company].filter(Boolean).join('／') || '契約')}</td><td>${cell(r.beneficiary)}</td><td>${cell(r.proxyClaimant)}</td><td>${cell(r.policyholderAgent)}</td><td>${cell(r.familyRegistration)}</td><td>${cell(r.contactInfo)}</td></tr>`).join('');
+      return `<div style="margin-top:8px;">
+        <p style="font-size:11px;font-weight:700;margin:4px 0;">受取人・代理人・家族登録・連絡先の一覧</p>
+        <table><tr><th>No</th><th>契約</th><th>受取人</th><th>指定代理請求人</th><th>契約者代理人</th><th>家族登録</th><th>連絡先（家族・代理人）</th></tr>${rows}</table>
       </div>`;
     };
     // 【不具合修正】連携先の顧客レコードに名前・年齢情報が無い場合にサスペクト側の既存の
@@ -41961,12 +42012,14 @@ function NexusPlanningSection({
         <h3>既契約一覧（本人）</h3>
         <table class="contract-table"><colgroup><col style="width:3%"><col style="width:12%"><col style="width:12%"><col style="width:10%"><col style="width:10%"><col style="width:8%"><col style="width:9%"><col style="width:9%"><col style="width:10%"><col style="width:9%"><col style="width:8%"></colgroup><tr><th>No</th><th>目的</th><th>保険種類</th><th>保険会社</th><th>証券番号</th><th>契約日</th><th>保険期間</th><th>払込期間</th><th>保険金額（加入当初）</th><th>現在の解約返戻金</th><th>保険料</th></tr>${rowsHtml(docContracts)}</table>
         ${notesHtml(docContracts)}
+        ${relationsHtml(docContracts)}
       </div>
       ${linkedCorp ? `
       <div class="print-section">
         <h3>既契約一覧（関連法人：${escapeHtmlForPrint(linkedCorp.corporateName)}）</h3>
         <table class="contract-table"><colgroup><col style="width:3%"><col style="width:12%"><col style="width:12%"><col style="width:10%"><col style="width:10%"><col style="width:8%"><col style="width:9%"><col style="width:9%"><col style="width:10%"><col style="width:9%"><col style="width:8%"></colgroup><tr><th>No</th><th>目的</th><th>保険種類</th><th>保険会社</th><th>証券番号</th><th>契約日</th><th>保険期間</th><th>払込期間</th><th>保険金額（加入当初）</th><th>現在の解約返戻金</th><th>保険料</th></tr>${rowsHtml(docCorpContracts)}</table>
         ${notesHtml(docCorpContracts)}
+        ${relationsHtml(docCorpContracts)}
       </div>
         ${buildPurposeRowsForPrint('保障集計（法人）', docCorpContracts)}
       ` : ''}
@@ -41975,6 +42028,7 @@ function NexusPlanningSection({
         <h3>既契約一覧（配偶者：${escapeHtmlForPrint(linkedSpouseCustomer.name)}）</h3>
         <table class="contract-table"><colgroup><col style="width:3%"><col style="width:12%"><col style="width:12%"><col style="width:10%"><col style="width:10%"><col style="width:8%"><col style="width:9%"><col style="width:9%"><col style="width:10%"><col style="width:9%"><col style="width:8%"></colgroup><tr><th>No</th><th>目的</th><th>保険種類</th><th>保険会社</th><th>証券番号</th><th>契約日</th><th>保険期間</th><th>払込期間</th><th>保険金額（加入当初）</th><th>現在の解約返戻金</th><th>保険料</th></tr>${rowsHtml(docSpouseContracts)}</table>
         ${notesHtml(docSpouseContracts)}
+        ${relationsHtml(docSpouseContracts)}
       </div>
       ` : ''}
       ${docIsCoupleScope ? docChildrenContractsByKid.map(c => `
@@ -41982,6 +42036,7 @@ function NexusPlanningSection({
         <h3>既契約一覧（子：${escapeHtmlForPrint(c.name)}）</h3>
         <table class="contract-table"><colgroup><col style="width:3%"><col style="width:12%"><col style="width:12%"><col style="width:10%"><col style="width:10%"><col style="width:8%"><col style="width:9%"><col style="width:9%"><col style="width:10%"><col style="width:9%"><col style="width:8%"></colgroup><tr><th>No</th><th>目的</th><th>保険種類</th><th>保険会社</th><th>証券番号</th><th>契約日</th><th>保険期間</th><th>払込期間</th><th>保険金額（加入当初）</th><th>現在の解約返戻金</th><th>保険料</th></tr>${rowsHtml(c.contracts)}</table>
         ${notesHtml(c.contracts)}
+        ${relationsHtml(c.contracts)}
       </div>
       `).join('') : ''}
       <div class="print-section">
