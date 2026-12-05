@@ -8823,6 +8823,7 @@ function CustomerDetail({
   onRegisterReferrer,
   onOpenCustomer,
   onOpenCorpPlanning,
+  onOpenPlanning,
   tasks,
   setTasks,
   activityLogs,
@@ -8840,6 +8841,12 @@ function CustomerDetail({
   // 契約一覧の担当区分による絞り込み（すべて／当社担当／他代理店契約）。初期表示は「すべて」。
   const [contractResponsibleFilter, setContractResponsibleFilter] = useState('すべて');
   const c = customer;
+  const detailScrollRef = React.useRef(null);
+  // 【不具合修正】関連顧客へのジャンプ等で表示中の顧客が切り替わっても、この全画面表示
+  // （.full-screen）自身のスクロール位置が残ってしまうため、顧客が変わるたびに先頭へ戻す。
+  React.useEffect(() => {
+    if (detailScrollRef.current) detailScrollRef.current.scrollTop = 0;
+  }, [c.id]);
   const rank = calcCustomerRank(c, customers);
   const ri = RANK_INFO[rank];
   const referredByCustomer = customers.find(x => x.id === c.referredBy);
@@ -8849,7 +8856,8 @@ function CustomerDetail({
   const apptDays = daysUntil(c.nextAppt);
   const household = c.customerType !== '法人' ? classifyHousehold(buildHouseholdInput(c, customers)) : null;
   return /*#__PURE__*/React.createElement("div", {
-    className: "full-screen"
+    className: "full-screen",
+    ref: detailScrollRef
   }, /*#__PURE__*/React.createElement("div", {
     className: "full-header"
   }, /*#__PURE__*/React.createElement("button", {
@@ -8867,7 +8875,13 @@ function CustomerDetail({
     style: {
       flex: 1
     }
-  }), /*#__PURE__*/React.createElement("button", {
+  }), c.customerType !== '法人' && onOpenPlanning && /*#__PURE__*/React.createElement("button", {
+    className: "btn btn-outline btn-sm",
+    style: {
+      marginRight: 6
+    },
+    onClick: () => onOpenPlanning(c.id)
+  }, "🖨️ 資料"), /*#__PURE__*/React.createElement("button", {
     className: "btn btn-primary btn-sm",
     onClick: onEdit
   }, "編集"), /*#__PURE__*/React.createElement("button", {
@@ -40616,10 +40630,24 @@ function NexusSecuritiesAccountsSection({ accounts, ops, holdingOps, candidates 
 
 function NexusPlanningSection({
   customers,
-  setCustomers
+  setCustomers,
+  initialCustomerId
 }) {
   const individualCustomers = customers.filter(c => c.customerType !== '法人');
-  const [selectedId, setSelectedId] = useState(individualCustomers[0] && individualCustomers[0].id || customers[0] && customers[0].id || null);
+  const [selectedId, setSelectedId] = useState(initialCustomerId || individualCustomers[0] && individualCustomers[0].id || customers[0] && customers[0].id || null);
+  // 顧客詳細の「🖨️ 資料」ボタンから遷移してきた場合は、その顧客を選択した状態で開き、
+  // 印刷ボタンのあるカード（この画面の最下部）までスクロールする。
+  React.useEffect(() => {
+    if (!initialCustomerId) return;
+    setSelectedId(initialCustomerId);
+    const t = setTimeout(() => {
+      const el = document.getElementById('nexus-planning-print-card');
+      if (el) el.scrollIntoView({
+        block: 'start'
+      });
+    }, 120);
+    return () => clearTimeout(t);
+  }, [initialCustomerId]);
   const [showPrint, setShowPrint] = useState(false);
   const [printScope, setPrintScope] = useState('self'); // 'self' | 'couple' — 資料（印刷・Excel出力）の対象範囲
   const [anonymizeNames, setAnonymizeNames] = useState(false); // 印刷時に本人・配偶者・お子様・ご家族の名前を伏せるか（AI等への共有用）
@@ -46163,7 +46191,8 @@ function NexusPlanningSection({
     summaryFn: a => `${a.title || '（対応内容未入力）'}／優先度${a.priority || '—'}／${a.status || '未着手'}${a.dueDate ? '／期限' + a.dueDate : ''}`,
     emptyText: "今後やることが登録されていません"
   }), /*#__PURE__*/React.createElement("div", {
-    className: "card"
+    className: "card",
+    id: "nexus-planning-print-card"
   }, linkedSpouseCustomer && /*#__PURE__*/React.createElement("div", {
     className: "form-group",
     style: {
@@ -47379,9 +47408,15 @@ function NexusTab({
   mission,
   setMission,
   onNavigate,
-  corpPlanningTargetId
+  corpPlanningTargetId,
+  planningTargetId
 }) {
-  const [subTab, setSubTab] = useState(corpPlanningTargetId ? 'corpPlanning' : 'list');
+  const [subTab, setSubTab] = useState(corpPlanningTargetId ? 'corpPlanning' : planningTargetId ? 'planning' : 'list');
+  // 顧客詳細の「🖨️ 資料」ボタンから遷移してきた場合はプランニングのサブタブを開く。
+  // 既に人脈タブが表示中のケースでも切り替わるよう、初期値だけでなく変更にも追随する。
+  React.useEffect(() => {
+    if (planningTargetId) setSubTab('planning');
+  }, [planningTargetId]);
   const [sortMode, setSortMode] = useState('gap');
   const [networkView, setNetworkView] = useState('referral');
   const [query, setQuery] = useState('');
@@ -47509,7 +47544,8 @@ function NexusTab({
     setServiceLinks: setServiceLinks
   }), subTab === 'planning' && /*#__PURE__*/React.createElement(NexusPlanningSection, {
     customers: customers,
-    setCustomers: setCustomers
+    setCustomers: setCustomers,
+    initialCustomerId: planningTargetId
   }), subTab === 'corpPlanning' && /*#__PURE__*/React.createElement(NexusCorpPlanningSection, {
     customers: customers,
     setCustomers: setCustomers,
@@ -54112,9 +54148,17 @@ function App() {
   // 「🔗 この記憶から広げる」で表示中のMemory（nullなら非表示）。
   const [nexusMemoryExploreTarget, setNexusMemoryExploreTarget] = useState(null);
   const [corpPlanningTargetId, setCorpPlanningTargetId] = useState('');
+  // 顧客詳細の「🖨️ 資料」ボタンから個人プランニング（人脈タブ＞プランニング）を開く際の対象顧客ID。
+  const [planningTargetId, setPlanningTargetId] = useState('');
   const [showAiExport, setShowAiExport] = useState(false);
   const [showCustomerSearch, setShowCustomerSearch] = useState(false);
   const [selectedCustomer, setSelectedCustomer] = useState(null);
+  // 【不具合修正】タブ切替や顧客詳細の対象が変わってもスクロール位置が残り、新しい画面の
+  // 途中に着地してしまう問題への対処。メイン画面のスクロールは window 側にあるため、
+  // ビューが変わるたびに先頭へ戻す（ビューが変わらない再描画では発火しない）。
+  React.useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [tab, selectedCustomer ? selectedCustomer.id : null]);
   const [editingCustomer, setEditingCustomer] = useState(null);
   const [showCustomerForm, setShowCustomerForm] = useState(false);
   // P0a：バックアップ・復元の状態表示（最終バックアップ日時・自動退避の有無）を、
@@ -55530,7 +55574,8 @@ function App() {
       setTab(t === 'customers' ? 'list' : t);
       if (c) setSelectedCustomer(c);
     },
-    corpPlanningTargetId: corpPlanningTargetId
+    corpPlanningTargetId: corpPlanningTargetId,
+    planningTargetId: planningTargetId
   }), tab === 'contracts' && /*#__PURE__*/React.createElement(NexusContractManagementScreen, {
     customers: customers,
     opportunities: opportunities,
@@ -55637,6 +55682,13 @@ function App() {
     },
     onOpenCorpPlanning: corpId => {
       setCorpPlanningTargetId(corpId);
+      setPlanningTargetId('');
+      setSelectedCustomer(null);
+      setTab('nexus');
+    },
+    onOpenPlanning: customerId => {
+      setPlanningTargetId(customerId);
+      setCorpPlanningTargetId('');
       setSelectedCustomer(null);
       setTab('nexus');
     }
