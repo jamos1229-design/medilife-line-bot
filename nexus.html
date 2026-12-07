@@ -41673,12 +41673,26 @@ function NexusPlanningSection({
   };
   const buildPurposeRowsForPrint = (title, list, ownerName, insuredAge) => buildPurposeRowsFromSummary(title, nexusPurposeSummary(ownerName ? nexusOwnCoverageContracts(list, ownerName) : list, insuredAge));
   const buildPrintHtml = () => {
+    // 【改修 2026-12-07】既契約一覧に「現在の積立金」列を追加した。従来は解約返戻金しか
+    // 載っておらず、解約控除期間中の契約は積立金（控除前の貯まり）より解約返戻金が小さく
+    // 見えるため「見劣りする」という日下さんの指摘への対応。積立金を主表示（太字）とし、
+    // 解約控除ありの契約には同じセル内に「解約控除期間中（解約控除額）」を併記して、
+    // 右隣の解約返戻金が控除後の金額であることが分かるようにする。積立金と解約返戻金は
+    // 別データであり、ここでも差額からの逆算・自動計算はしない（既存の設計方針どおり）。
+    const accumulationCellHtml = r => {
+      const hasAcc = nexusHasValue(r.currentAccumulationValue);
+      const valuePart = hasAcc ? `<b>${Number(r.currentAccumulationValue).toLocaleString()}円</b>` : (r.surrenderChargeStatus === 'あり' ? '未登録' : '');
+      const datePart = hasAcc && r.valuationDate ? `<br><span style="font-size:9.5px;color:#666;">（${escapeHtmlForPrint(r.valuationDate)}時点）</span>` : '';
+      const chargePart = r.surrenderChargeStatus === 'あり' ? `<br><span style="font-size:9.5px;color:#b94a3d;">※解約控除期間中${nexusHasValue(r.surrenderChargeAmount) ? `（解約控除 ${Number(r.surrenderChargeAmount).toLocaleString()}円）` : ''}</span>` : '';
+      return valuePart + datePart + chargePart;
+    };
     const rowsHtml = list => list.length ? list.map((r, i) => `
       <tr><td>${i + 1}</td><td>${escapeHtmlForPrint(nexusContractPurposes(r).join('、'))}</td><td>${escapeHtmlForPrint(r.type)}</td><td>${escapeHtmlForPrint(r.company)}</td><td>${escapeHtmlForPrint(r.policyNum)}</td>
       <td>${escapeHtmlForPrint(r.date)}</td><td>${escapeHtmlForPrint(r.termNote || r.termEnd)}</td><td>${escapeHtmlForPrint(r.paymentTermNote || r.paymentTermEnd)}</td>
       <td>${r.coverageAmount ? Number(r.coverageAmount).toLocaleString() + (r.currency || '円') : ''}</td>
+      <td>${accumulationCellHtml(r)}</td>
       <td>${r.currentSurrenderValue ? Number(r.currentSurrenderValue).toLocaleString() + '円' : ''}</td>
-      <td>${escapeHtmlForPrint(nexusContractPremiumText(r))}${r.paymentCycle || ''}</td></tr>`).join('') : '<tr><td colspan="11">登録なし</td></tr>';
+      <td>${escapeHtmlForPrint(nexusContractPremiumText(r))}${r.paymentCycle || ''}</td></tr>`).join('') : '<tr><td colspan="12">登録なし</td></tr>';
     // 契約一覧の表には収まらない「補償内容」「備考」「特約」を、表の下に契約ごとの注記として補足表示する
     const notesHtml = list => {
       const withNotes = list.filter(r => (r.coverage || '').trim() || (r.memo || '').trim() || (r.insuredName || '').trim() || (r.beneficiary || '').trim() || (r.proxyClaimant || '').trim() || (r.policyholderAgent || '').trim() || (r.familyRegistration || '').trim() || (r.contactInfo || '').trim() || (r.riders || []).some(rd => (parseFloat(rd.amount) || 0) > 0));
@@ -42038,14 +42052,14 @@ function NexusPlanningSection({
       </div>
       <div class="print-section">
         <h3>既契約一覧（本人）</h3>
-        <table class="contract-table"><colgroup><col style="width:3%"><col style="width:12%"><col style="width:12%"><col style="width:10%"><col style="width:10%"><col style="width:8%"><col style="width:9%"><col style="width:9%"><col style="width:10%"><col style="width:9%"><col style="width:8%"></colgroup><tr><th>No</th><th>目的</th><th>保険種類</th><th>保険会社</th><th>証券番号</th><th>契約日</th><th>保険期間</th><th>払込期間</th><th>保険金額（加入当初）</th><th>現在の解約返戻金</th><th>保険料</th></tr>${rowsHtml(docContracts)}</table>
+        <table class="contract-table"><colgroup><col style="width:3%"><col style="width:11%"><col style="width:11%"><col style="width:9%"><col style="width:9%"><col style="width:7%"><col style="width:8%"><col style="width:8%"><col style="width:9%"><col style="width:9%"><col style="width:8%"><col style="width:8%"></colgroup><tr><th>No</th><th>目的</th><th>保険種類</th><th>保険会社</th><th>証券番号</th><th>契約日</th><th>保険期間</th><th>払込期間</th><th>保険金額（加入当初）</th><th>現在の積立金</th><th>現在の解約返戻金</th><th>保険料</th></tr>${rowsHtml(docContracts)}</table>
         ${notesHtml(docContracts)}
         ${relationsHtml(docContracts)}
       </div>
       ${linkedCorp ? `
       <div class="print-section">
         <h3>既契約一覧（関連法人：${escapeHtmlForPrint(linkedCorp.corporateName)}）</h3>
-        <table class="contract-table"><colgroup><col style="width:3%"><col style="width:12%"><col style="width:12%"><col style="width:10%"><col style="width:10%"><col style="width:8%"><col style="width:9%"><col style="width:9%"><col style="width:10%"><col style="width:9%"><col style="width:8%"></colgroup><tr><th>No</th><th>目的</th><th>保険種類</th><th>保険会社</th><th>証券番号</th><th>契約日</th><th>保険期間</th><th>払込期間</th><th>保険金額（加入当初）</th><th>現在の解約返戻金</th><th>保険料</th></tr>${rowsHtml(docCorpContracts)}</table>
+        <table class="contract-table"><colgroup><col style="width:3%"><col style="width:11%"><col style="width:11%"><col style="width:9%"><col style="width:9%"><col style="width:7%"><col style="width:8%"><col style="width:8%"><col style="width:9%"><col style="width:9%"><col style="width:8%"><col style="width:8%"></colgroup><tr><th>No</th><th>目的</th><th>保険種類</th><th>保険会社</th><th>証券番号</th><th>契約日</th><th>保険期間</th><th>払込期間</th><th>保険金額（加入当初）</th><th>現在の積立金</th><th>現在の解約返戻金</th><th>保険料</th></tr>${rowsHtml(docCorpContracts)}</table>
         ${notesHtml(docCorpContracts)}
         ${relationsHtml(docCorpContracts)}
       </div>
@@ -42054,7 +42068,7 @@ function NexusPlanningSection({
       ${docIsCoupleScope ? `
       <div class="print-section">
         <h3>既契約一覧（配偶者：${escapeHtmlForPrint(linkedSpouseCustomer.name)}）</h3>
-        <table class="contract-table"><colgroup><col style="width:3%"><col style="width:12%"><col style="width:12%"><col style="width:10%"><col style="width:10%"><col style="width:8%"><col style="width:9%"><col style="width:9%"><col style="width:10%"><col style="width:9%"><col style="width:8%"></colgroup><tr><th>No</th><th>目的</th><th>保険種類</th><th>保険会社</th><th>証券番号</th><th>契約日</th><th>保険期間</th><th>払込期間</th><th>保険金額（加入当初）</th><th>現在の解約返戻金</th><th>保険料</th></tr>${rowsHtml(docSpouseContracts)}</table>
+        <table class="contract-table"><colgroup><col style="width:3%"><col style="width:11%"><col style="width:11%"><col style="width:9%"><col style="width:9%"><col style="width:7%"><col style="width:8%"><col style="width:8%"><col style="width:9%"><col style="width:9%"><col style="width:8%"><col style="width:8%"></colgroup><tr><th>No</th><th>目的</th><th>保険種類</th><th>保険会社</th><th>証券番号</th><th>契約日</th><th>保険期間</th><th>払込期間</th><th>保険金額（加入当初）</th><th>現在の積立金</th><th>現在の解約返戻金</th><th>保険料</th></tr>${rowsHtml(docSpouseContracts)}</table>
         ${notesHtml(docSpouseContracts)}
         ${relationsHtml(docSpouseContracts)}
       </div>
@@ -42062,7 +42076,7 @@ function NexusPlanningSection({
       ${docIsCoupleScope ? docChildrenContractsByKid.map(c => `
       <div class="print-section">
         <h3>既契約一覧（子：${escapeHtmlForPrint(c.name)}）</h3>
-        <table class="contract-table"><colgroup><col style="width:3%"><col style="width:12%"><col style="width:12%"><col style="width:10%"><col style="width:10%"><col style="width:8%"><col style="width:9%"><col style="width:9%"><col style="width:10%"><col style="width:9%"><col style="width:8%"></colgroup><tr><th>No</th><th>目的</th><th>保険種類</th><th>保険会社</th><th>証券番号</th><th>契約日</th><th>保険期間</th><th>払込期間</th><th>保険金額（加入当初）</th><th>現在の解約返戻金</th><th>保険料</th></tr>${rowsHtml(c.contracts)}</table>
+        <table class="contract-table"><colgroup><col style="width:3%"><col style="width:11%"><col style="width:11%"><col style="width:9%"><col style="width:9%"><col style="width:7%"><col style="width:8%"><col style="width:8%"><col style="width:9%"><col style="width:9%"><col style="width:8%"><col style="width:8%"></colgroup><tr><th>No</th><th>目的</th><th>保険種類</th><th>保険会社</th><th>証券番号</th><th>契約日</th><th>保険期間</th><th>払込期間</th><th>保険金額（加入当初）</th><th>現在の積立金</th><th>現在の解約返戻金</th><th>保険料</th></tr>${rowsHtml(c.contracts)}</table>
         ${notesHtml(c.contracts)}
         ${relationsHtml(c.contracts)}
       </div>
@@ -42442,8 +42456,11 @@ function NexusPlanningSection({
     row += 1;
 
     // 既契約一覧＋保障集計（本人／法人／配偶者）、世帯合算は保障集計のみ
-    const contractHeaders = ['No', '目的', '保険種類', '保険会社', '証券番号', '契約日', '保険期間', '払込期間', '保険金額(加入当初)', '通貨', '現在の解約返戻金', '保険料', '払込方法'];
-    const contractRows = list => list.map((r, i) => [i + 1, nexusContractPurposes(r).join('、'), r.type || '', r.company || '', r.policyNum || '', r.date || '', r.termNote || r.termEnd || '', r.paymentTermNote || r.paymentTermEnd || '', r.coverageAmount ? Number(r.coverageAmount) : '', r.currency || '円', r.currentSurrenderValue ? Number(r.currentSurrenderValue) : '', r.premium ? Number(r.premium) : '', r.paymentCycle || '']);
+    // 【改修 2026-12-07】印刷資料と同様に「現在の積立金」「解約控除」の列を追加した
+    // （解約返戻金だけでは解約控除期間中の契約が見劣りするため）。解約控除は金額が
+    // 登録済みなら金額、未登録なら「あり（金額未登録）」と出す。
+    const contractHeaders = ['No', '目的', '保険種類', '保険会社', '証券番号', '契約日', '保険期間', '払込期間', '保険金額(加入当初)', '通貨', '現在の積立金', '解約控除', '現在の解約返戻金', '保険料', '払込方法'];
+    const contractRows = list => list.map((r, i) => [i + 1, nexusContractPurposes(r).join('、'), r.type || '', r.company || '', r.policyNum || '', r.date || '', r.termNote || r.termEnd || '', r.paymentTermNote || r.paymentTermEnd || '', r.coverageAmount ? Number(r.coverageAmount) : '', r.currency || '円', nexusHasValue(r.currentAccumulationValue) ? Number(r.currentAccumulationValue) : '', r.surrenderChargeStatus === 'あり' ? (nexusHasValue(r.surrenderChargeAmount) ? Number(r.surrenderChargeAmount) : 'あり（金額未登録）') : (r.surrenderChargeStatus || ''), r.currentSurrenderValue ? Number(r.currentSurrenderValue) : '', r.premium ? Number(r.premium) : '', r.paymentCycle || '']);
     const addPurposeSummaryFromSummary = summary => {
       const {
         byPurpose,
@@ -42511,7 +42528,7 @@ function NexusPlanningSection({
     const addContractBlock = (title, list, ownerName, insuredAge) => {
       row = nexusXlsxSubTitle(ws, row, title, contractHeaders.length);
       row = nexusXlsxHeaderRow(ws, row, contractHeaders);
-      row = nexusXlsxDataRows(ws, row, list.length ? contractRows(list) : [['登録なし']], [9, 11, 12]);
+      row = nexusXlsxDataRows(ws, row, list.length ? contractRows(list) : [['登録なし']], [9, 11, 12, 13, 14]);
       row += 1;
       addPurposeSummary(ownerName ? nexusOwnCoverageContracts(list, ownerName) : list, insuredAge);
       row += 2;
@@ -43886,7 +43903,7 @@ function NexusPlanningSection({
       borderCollapse: 'collapse',
       fontSize: 11.5
     }
-  }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, ['目的', '保険種類', '保険会社', '証券番号', '契約日', '保険期間', '払込期間', '保険金額（加入当初）', '現在の解約返戻金', '保険料'].map(h => /*#__PURE__*/React.createElement("th", {
+  }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, ['目的', '保険種類', '保険会社', '証券番号', '契約日', '保険期間', '払込期間', '保険金額（加入当初）', '現在の積立金', '現在の解約返戻金', '保険料'].map(h => /*#__PURE__*/React.createElement("th", {
     key: h,
     style: {
       border: '1px solid var(--border)',
@@ -43947,6 +43964,29 @@ function NexusPlanningSection({
       textAlign: 'center'
     }
   }, r.coverageAmount ? Number(r.coverageAmount).toLocaleString() + (r.currency || '円') : '—'), /*#__PURE__*/React.createElement("td", {
+    style: {
+      border: '1px solid var(--border)',
+      padding: '5px 4px',
+      textAlign: 'center',
+      color: nexusHasValue(r.currentAccumulationValue) ? 'var(--accent)' : 'inherit',
+      fontWeight: nexusHasValue(r.currentAccumulationValue) ? 700 : 400
+    }
+    // 【改修 2026-12-07】印刷資料と同様に「現在の積立金」列を追加。解約控除ありの契約は
+    // 積立金の下に「解約控除期間中（解約控除額）」を小さく併記し、解約返戻金だけが
+    // 小さく見える（見劣りする）状態を避ける。
+  }, nexusHasValue(r.currentAccumulationValue) ? Number(r.currentAccumulationValue).toLocaleString() + '円' : '—', r.surrenderChargeStatus === 'あり' && /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 9.5,
+      color: '#b94a3d',
+      fontWeight: 400
+    }
+  }, "※解約控除期間中", nexusHasValue(r.surrenderChargeAmount) ? `（解約控除 ${Number(r.surrenderChargeAmount).toLocaleString()}円）` : ''), nexusHasValue(r.currentAccumulationValue) && r.valuationDate && /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 9.5,
+      color: 'var(--text-sub)',
+      fontWeight: 400
+    }
+  }, "（", r.valuationDate, "時点）")), /*#__PURE__*/React.createElement("td", {
     style: {
       border: '1px solid var(--border)',
       padding: '5px 4px',
